@@ -29,6 +29,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     private static readonly UIntPtr TIMER_PAINT_POLL = new(11);
     private static readonly UIntPtr TIMER_NAV_RETRY = new(12);
     private static readonly UIntPtr TIMER_LEASE = new(13);
+    private static readonly UIntPtr TIMER_MONITORS_OFF = new(14);
     private const uint LeaseCheckIntervalMs = 1_000;
     private const int WebErrorOperationCanceled = 14;
     // Watchdog policy shared by both kiosk owners (Program's Y70 branch and
@@ -137,6 +138,15 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
 
     private MonitorInfo _monitor;
     private readonly string _navigationUrl;
+    private readonly PanelMonitorPower? _monitorPower;
+    private static readonly Guid SessionDisplayStatus = new("2B84C20E-AD23-4DDF-93DB-05FFBD7EFCA5");
+    private IntPtr _displayNotification;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr RegisterPowerSettingNotification(IntPtr recipient, in Guid setting, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnregisterPowerSettingNotification(IntPtr handle);
     private readonly bool _refitOnDisplayChange;
     // EDID-stable id of the display this kiosk hosts; the key WM_DISPLAYCHANGE
     // re-resolves the monitor by. Same value MonitorKioskManager keys on.
@@ -173,7 +183,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
     /// reconcile. Off for the Y70 kiosk, whose owner drives bounds changes.</param>
     public PanelKioskWindow(MonitorInfo monitor, string navigationUrl, bool guardMonitor,
         bool refitOnDisplayChange = false, bool seeThrough = false, bool compatibilityRendering = false,
-        bool topmost = true, bool clickThrough = false, bool isPrimary = false)
+        bool topmost = true, bool clickThrough = false, bool isPrimary = false, bool isY70 = false)
     {
         _seeThrough = seeThrough;
         _isPrimary = isPrimary;
@@ -187,6 +197,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         var refreshHz = Native.GetDisplayRefreshHz(monitor.DeviceName);
         _navigationUrl = refreshHz > 0 ? $"{navigationUrl}&displayHz={refreshHz}" : navigationUrl;
         _refitOnDisplayChange = refitOnDisplayChange;
+        if (isY70) _monitorPower = new PanelMonitorPower(_navigationUrl);
         _stableDisplayId = DisplayIdentity.ResolveStableId(monitor.DeviceName);
 
         // Suppress the cursor-warp-on-touch for this monitor while the kiosk
@@ -232,6 +243,9 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             Log.Info($"panel-kiosk ctor monitor={monitor.Index} bounds={b.Left},{b.Top},{b.Width}x{b.Height} hwnd=0x{Hwnd:X} url={LogRedact.Url(navigationUrl)}");
 
             // A click-through kiosk starts with an empty region and only the
+            if (_monitorPower is not null)
+                _displayNotification = RegisterPowerSettingNotification(Hwnd, SessionDisplayStatus, 0);
+
             // page's own hit-test report widens it, so a page that never loads
             // leaves the desktop usable.
             ApplyRegion();
@@ -499,7 +513,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         if (Native.SetWindowRgn(Hwnd, region, false) == 0 && region != IntPtr.Zero) Native.DeleteObject(region);
     }
 
-    private void OnPanelMessage(PanelHostMessage msg)
+    private void OnPanelMessage(PanelHostMessage msg, string? source)
     {
         if (_disposed) return;
         switch (msg.Kind)
@@ -522,9 +536,72 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                 if (msg.Frost is { } frost) ApplyFrost(frost);
                 break;
         }
+            case PanelMessageKind.MonitorsOff:
+                if (CanTurnOffMonitors && _monitorPower is not null
+                    && _monitorPower.TryArm(source, msg.RequestId, Environment.TickCount64, InputTick()))
+                {
+                    if (Native.SetTimer(Hwnd, TIMER_MONITORS_OFF, PanelMonitorPower.SettleMs, IntPtr.Zero) != UIntPtr.Zero)
+                        break;
+                    _monitorPower.Clear();
+                }
+                PostToPage(PanelMonitorPower.Result(msg.RequestId, false));
+                break;
+            case PanelMessageKind.CancelMonitorsOff:
+                if (_monitorPower?.Cancel(source, msg.RequestId) == true) Native.KillTimer(Hwnd, TIMER_MONITORS_OFF);
+                break;
     }
 
     /// <summary>
+    private bool CanTurnOffMonitors => !_disposed && !Failed && !PanelMonitorGuard.SessionLocked
+        && Hwnd != IntPtr.Zero && Native.IsWindowVisible(Hwnd);
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct LastInput
+    {
+        public uint Size;
+        public uint Tick;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetLastInputInfo(ref LastInput input);
+
+    private static uint? InputTick()
+    {
+        var input = new LastInput { Size = 8 };
+        return GetLastInputInfo(ref input) ? input.Tick : null;
+    }
+
+    private void FinishMonitorsOff()
+    {
+        var now = Environment.TickCount64;
+        if (_monitorPower?.TakeDue(now) is not { } request) return;
+        Native.KillTimer(Hwnd, TIMER_MONITORS_OFF);
+        var accepted = CanTurnOffMonitors && request.CanPost(now, InputTick())
+            && _monitorPower.TryPost(request.Source, now,
+                (message, command, value) => Native.PostMessageW(Hwnd, message, command, value), request.Recovery);
+        if (accepted && _displayNotification != IntPtr.Zero) _monitorPower.WatchWake(request, now);
+        Log.Info($"panel-kiosk monitor power-off request={request.Id} elapsedMs={now - request.Started} posted={accepted} recovery={request.Recovery}");
+        if (!request.Recovery) PostToPage(PanelMonitorPower.Result(request.Id, accepted));
+    }
+
+    private void HandleDisplayState(IntPtr data)
+    {
+        if (_monitorPower is null || data == IntPtr.Zero || Marshal.PtrToStructure<Guid>(data) != SessionDisplayStatus
+            || Marshal.ReadInt32(data, 16) != 4) return;
+        var state = Marshal.ReadInt32(data, 20);
+        var now = Environment.TickCount64;
+        var recover = CanTurnOffMonitors && _monitorPower.ObserveDisplay(state, now, InputTick());
+        Log.Info($"panel-kiosk session display state={state} recovery={recover}");
+        if (recover && Native.SetTimer(Hwnd, TIMER_MONITORS_OFF, PanelMonitorPower.SettleMs, IntPtr.Zero) == UIntPtr.Zero)
+            _monitorPower.Clear();
+    }
+
+    private void CancelMonitorsOff()
+    {
+        _monitorPower?.Clear();
+        if (Hwnd != IntPtr.Zero) Native.KillTimer(Hwnd, TIMER_MONITORS_OFF);
+    }
+
     /// Turn the foreign-window guard on or off on the live kiosk. Idempotent:
     /// starting when already running (or stopping when already off) is a no-op.
     /// Runs on the message-loop thread (ctor + prefs poll), same as the guard's
@@ -632,6 +709,10 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
                 return IntPtr.Zero;
 
             case Native.WM_DISPLAYCHANGE:
+            case 0x0218: // WM_POWERBROADCAST
+                if (wParam == (IntPtr)0x8013) HandleDisplayState(lParam);
+                return null;
+
                 // Refit here rather than waiting for the owner's reconcile:
                 // that path is gated behind two service HTTP round-trips, and
                 // until it lands the window still spans its pre-rotation rect,
@@ -700,6 +781,11 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
 
             case Native.WM_TIMER:
                 if (WebViewWidgetHost.OwnsTimer(wParam))
+                if (wParam == (IntPtr)(long)TIMER_MONITORS_OFF.ToUInt64())
+                {
+                    FinishMonitorsOff();
+                    return IntPtr.Zero;
+                }
                 {
                     _widgets?.OnTimer(wParam);
                     return IntPtr.Zero;
@@ -872,6 +958,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             }
         }
         catch (Exception ex) { Log.Error($"panel-kiosk NavStarting: {ex.Message}"); }
+                owner.CancelMonitorsOff();
         return WebView2Native.S_OK;
     }
 
@@ -918,6 +1005,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         owner.OnPageLost(pageAlive: !pageGone);
         if (pageGone)
         {
+        owner.CancelMonitorsOff();
             owner.Failed = true;
             Native.KillTimer(owner.Hwnd, TIMER_PAINT_POLL);
         }
@@ -1008,7 +1096,7 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
             Native.GetClientRect(owner.Hwnd, out var rc);
             var panelMsg = PanelHostMessage.Parse(json, rc.Right - rc.Left, rc.Bottom - rc.Top);
             if (panelMsg.Kind == PanelMessageKind.NotPanel) owner._widgets?.OnWebMessage(source, json);
-            else if (WebViewWidgetProtocol.IsPanelOrigin(source, owner._navigationUrl)) owner.OnPanelMessage(panelMsg);
+            else if (WebViewWidgetProtocol.IsPanelOrigin(source, owner._navigationUrl)) owner.OnPanelMessage(panelMsg, source);
         }
         catch (Exception ex) { Log.Error($"panel-kiosk WebMessage: {ex.Message}"); }
         return WebView2Native.S_OK;
@@ -1063,8 +1151,14 @@ internal sealed unsafe class PanelKioskWindow : IWin32WindowOwner, IDisposable
         _disposed = true;
         _instances.TryRemove(_instanceId, out _);
         SnapshotKioskRects();
+        CancelMonitorsOff();
         if (_touchGuardHeld)
         {
+        if (_displayNotification != IntPtr.Zero)
+        {
+            UnregisterPowerSettingNotification(_displayNotification);
+            _displayNotification = IntPtr.Zero;
+        }
             _touchGuardHeld = false;
             TouchCursorGuard.Release();
         }

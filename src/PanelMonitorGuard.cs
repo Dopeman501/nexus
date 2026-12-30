@@ -40,6 +40,7 @@ internal sealed unsafe class PanelMonitorGuard : IDisposable
     // on the message-loop thread (WinEvent callbacks, the EnumWindows sweep,
     // and WM_WTSSESSION_CHANGE all arrive there).
     private static bool _sessionLocked;
+    internal static bool SessionLocked => _sessionLocked;
 
     private readonly IntPtr _kioskHwnd;
     private readonly IntPtr _panelMonitor;       // HMONITOR of the panel display

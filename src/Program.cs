@@ -282,7 +282,8 @@ internal static class Program
         var compat = _state?.Y70CompatibilityRendering ?? false;
         var topmost = _state?.PanelAlwaysOnTop ?? true;
         var url = PanelKioskUrl.For(ServiceOrigin, PanelDisplay.Surface, _pairedToken, seeThrough);
-        _panelKiosk = new PanelKioskWindow(target, url, reserve, seeThrough: seeThrough, compatibilityRendering: compat, topmost: topmost);
+        _panelKiosk = new PanelKioskWindow(target, url, reserve, seeThrough: seeThrough,
+            compatibilityRendering: compat, topmost: topmost, isY70: true);
         var created = _panelKiosk;
         // Drop the reference on ANY teardown, including one the OS drives
         // directly (bypassing ClosePanelKiosk), so a dead kiosk never

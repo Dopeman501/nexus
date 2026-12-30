@@ -50,9 +50,12 @@ internal enum PanelMessageKind
     Raise,
     Frost,
     Activatable,
+    MonitorsOff,
+    CancelMonitorsOff,
 }
 
-internal readonly record struct PanelHostMessage(PanelMessageKind Kind, HitRegionPlan? Plan, bool RaiseValue, FrostPlan? Frost = null)
+internal readonly record struct PanelHostMessage(PanelMessageKind Kind, HitRegionPlan? Plan, bool RaiseValue,
+    FrostPlan? Frost = null, int RequestId = 0)
 {
     private const string Prefix = "nexus.panel.";
     /// <summary>Posted to the page after the host reset its region or raise state under it.</summary>
@@ -84,6 +87,12 @@ internal readonly record struct PanelHostMessage(PanelMessageKind Kind, HitRegio
 
             if (type == "nexus.panel.hitTest")
                 return new PanelHostMessage(PanelMessageKind.HitTest, ReadPlan(root, windowWidth, windowHeight), false);
+
+            if (type is "nexus.panel.monitorsOff" or "nexus.panel.cancelMonitorsOff" && root.GetPropertyCount() == 2
+                && root.TryGetProperty("requestId", out var id) && id.ValueKind == JsonValueKind.Number
+                && id.TryGetInt32(out var requestId) && requestId > 0)
+                return new PanelHostMessage(type == "nexus.panel.monitorsOff"
+                    ? PanelMessageKind.MonitorsOff : PanelMessageKind.CancelMonitorsOff, null, false, RequestId: requestId);
 
             if (type == "nexus.panel.activatable"
                 && root.TryGetProperty("value", out var act)

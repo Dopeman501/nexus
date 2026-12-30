@@ -8,8 +8,8 @@
 	branch = main
 [submodule "nexus-overlay"]
 	path = nexus-overlay
-	url = https://github.com/hello-nexus/nexus-overlay.git
-	branch = main
+	url = ../nexus.git
+	branch = y70-overlay
 [submodule "nexus-rgb"]
 	path = nexus-rgb
 	url = ../nexus-rgb.git
